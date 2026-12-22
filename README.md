@@ -10,8 +10,14 @@ then get every frame as a separate full-resolution IMAGE output.
 | **CropDeck** | `CropDeck` | native auto-growing `images` group (`image_1 … image_16`) → up to 16 crop layers out (each layer crops from its own assigned input) |
 
 Category: `image/crop/layers`
+## Screenshots
 
+![CropBoard — interactive multi-layer cropper: canvas preview, per-layer frames and controls](CropBoard.jpg)
+
+![CropDeck — multi-input deck: native auto-growing image inputs with the thumbnail panel and per-layer source assignment](CropDeck.jpg)
 ---
+
+
 
 ## CropBoard
 
@@ -71,12 +77,6 @@ Restart ComfyUI. No dependencies beyond stock ComfyUI (torch + torchvision).
 - Crops are sampled with `F.grid_sample` at full source resolution; outside-the-image areas are zeros (black).
 - Saved workflows reference the class names `ImageCropLayers` / `CropDeck`; renaming the folder does not affect them.
 - Workflows saved before the autogrow migration load normally: flat `image_N` links are restored onto the native input group.
-
-## Screenshots
-
-![CropBoard — interactive multi-layer cropper: canvas preview, per-layer frames and controls](CropBoard.jpg)
-
-![CropDeck — multi-input deck: native auto-growing image inputs with the thumbnail panel and per-layer source assignment](CropDeck.jpg)
 
 ## License
 
