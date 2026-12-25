@@ -289,8 +289,206 @@ class CropDeck(io.ComfyNode):
                 results[k] = torch.zeros(1, 1, 1, 3, device=dev, dtype=torch.float32)
         return tuple(results[:MAX_LAYERS])
 
+# ================================================================ ToneDeck (curves)
+# Per-layer tone curves: 5 channels (lum/rgb/r/g/b), each a list of control points
+# [[x,y],...] in [0,1] sorted by x; default identity [[0,0],[1,1]].
+# Final per-channel LUT composes as: C_channel o RGB o Brightness (8-bit domain).
+CURVE_KEYS = ("lum", "rgb", "r", "g", "b")
+IDENTITY_CURVE = [[0.0, 0.0], [1.0, 1.0]]
+
+
+def parse_tone_state(raw):
+    """Parse tone_state_json -> (layers, active). Missing/invalid curves fall back to identity."""
+    raw = (raw or "").strip()
+    if not raw:
+        return [], 0
+    try:
+        data = json.loads(raw)
+    except Exception as e:
+        raise ValueError("tone_state_json: invalid JSON (%s)." % e)
+    if not isinstance(data, dict):
+        raise ValueError("tone_state_json: expected a JSON object.")
+    layers_raw = data.get("layers")
+    if not isinstance(layers_raw, list):
+        layers_raw = []
+    if len(layers_raw) > MAX_LAYERS:
+        raise ValueError("tone_state_json: %d layers exceed MAX_LAYERS=%d." % (len(layers_raw), MAX_LAYERS))
+    layers = []
+    for i, lr in enumerate(layers_raw):
+        if not isinstance(lr, dict):
+            raise ValueError("tone_state_json: layer #%d is not an object." % (i + 1))
+        d = {}
+        for key in CURVE_KEYS:
+            pts = lr.get(key)
+            ok = isinstance(pts, list) and all(
+                isinstance(p, (list, tuple)) and len(p) == 2 for p in pts)
+            d[key] = [[_f(p[0]), _f(p[1])] for p in pts] if ok else [list(p) for p in IDENTITY_CURVE]
+        layers.append(d)
+    active = int(_f(data.get("active", 0), 0))
+    if active < 0 or active >= max(len(layers), 1):
+        active = 0
+    return layers, active
+
+
+def _curve_lut(points):
+    """Control points -> 256-entry LUT (floats 0..1) via monotone cubic Hermite
+    (Fritsch-Carlson). Piecewise-flat outside the first/last point; y clamped to [0,1]."""
+    pts = []
+    for p in points or []:
+        try:
+            x = _cl(_f(p[0]), 0.0, 1.0)
+            y = _cl(_f(p[1]), 0.0, 1.0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        pts.append((x, y))
+    pts.sort(key=lambda t: t[0])
+    uniq = []
+    for x, y in pts:
+        if uniq and abs(uniq[-1][0] - x) < 1e-6:
+            continue
+        uniq.append((x, y))
+    pts = uniq or [[0.0, 0.0], [1.0, 1.0]]
+    if len(pts) == 1:
+        pts = [[0.0, pts[0][1]], [1.0, pts[0][1]]]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    n = len(pts)
+    dxs = [xs[i + 1] - xs[i] for i in range(n - 1)]
+    dys = [ys[i + 1] - ys[i] for i in range(n - 1)]
+    ms = [dys[i] / dxs[i] if dxs[i] > 0 else 0.0 for i in range(n - 1)]
+    m = [0.0] * n
+    m[0], m[-1] = ms[0], ms[-1]
+    for i in range(1, n - 1):
+        if ms[i - 1] * ms[i] <= 0:
+            m[i] = 0.0
+        else:                      # Fritsch-Carlson monotonicity limiter
+            w1 = 2.0 * dxs[i] + dxs[i - 1]
+            w2 = dxs[i] + 2.0 * dxs[i - 1]
+            m[i] = (w1 + w2) / (w1 / ms[i - 1] + w2 / ms[i])
+    lut = [0.0] * 256
+    seg = 0
+    for j in range(256):
+        x = j / 255.0
+        if x <= xs[0]:
+            lut[j] = ys[0]
+            continue
+        if x >= xs[-1]:
+            lut[j] = ys[-1]
+            continue
+        while seg < n - 2 and x > xs[seg + 1]:
+            seg += 1
+        h = dxs[seg]
+        t = (x - xs[seg]) / h if h > 0 else 0.0
+        t2, t3 = t * t, t * t * t
+        h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+        h10 = t3 - 2.0 * t2 + t
+        h01 = -2.0 * t3 + 3.0 * t2
+        h11 = t3 - t2
+        y = h00 * ys[seg] + h10 * h * m[seg] + h01 * ys[seg + 1] + h11 * h * m[seg + 1]
+        lut[j] = _cl(y, 0.0, 1.0)
+    return lut
+
+
+def tone_luts(layer, device):
+    """Compose per-channel LUTs for one layer -> torch float tensor [3,256] on `device`.
+    Chain: brightness(lum) -> rgb composite -> per-channel r/g/b (8-bit domain)."""
+    layer = layer or {}
+    bl = _curve_lut(layer.get("lum", IDENTITY_CURVE))
+    gl = _curve_lut(layer.get("rgb", IDENTITY_CURVE))
+    cl = {"r": _curve_lut(layer.get("r", IDENTITY_CURVE)),
+          "g": _curve_lut(layer.get("g", IDENTITY_CURVE)),
+          "b": _curve_lut(layer.get("b", IDENTITY_CURVE))}
+    b8 = [int(round(v * 255.0)) for v in bl]
+    g8 = [int(round(v * 255.0)) for v in gl]
+    rows = []
+    for key in ("r", "g", "b"):
+        c8 = [int(round(v * 255.0)) for v in cl[key]]
+        rows.append([c8[g8[b8[j]]] / 255.0 for j in range(256)])
+    return torch.tensor(rows, dtype=torch.float32, device=device)
+
+
+def apply_tone_lut(t, luts):
+    """Apply per-channel LUTs (torch [3,256]) to image tensor [B,H,W,3] float 0..1."""
+    idx = (t * 255.0).round().clamp(0, 255).long()
+    out = torch.empty_like(t)
+    for c in range(3):
+        out[..., c] = luts[c][idx[..., c]]
+    return out
+
+
+class ToneDeck(io.ComfyNode):
+    """Multi-input tone/curves deck: same positional slot model as CropDeck (input
+    image_N <-> layer N <-> output Layer N), but the canvas is a curves editor.
+    Each layer stores its own 5 curves (brightness / RGB composite / R / G / B);
+    outputs are the tone-adjusted source images at full resolution."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="ToneDeck",
+            display_name="ToneDeck",
+            category="image/color",
+            inputs=[
+                io.String.Input("tone_state_json", default="", multiline=True),
+                io.Autogrow.Input(
+                    "images",
+                    template=io.Autogrow.TemplateNames(
+                        io.Image.Input("image"),
+                        names=["image_%d" % i for i in range(1, MAX_LAYERS + 1)],
+                        min=0,
+                    ),
+                    optional=True,
+                    tooltip="Reference images; each tone layer adjusts the image from its own input slot.",
+                ),
+                io.Combo.Input("batch_mode", options=list(BATCH_MODES), default="first", optional=True),
+                io.Boolean.Input("fixed_outputs", default=True, optional=True),
+            ],
+            outputs=[io.Image.Output(display_name="Layer %d" % i) for i in range(1, MAX_LAYERS + 1)],
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, tone_state_json="", batch_mode="first", fixed_outputs=True, images=None):
+        ids = "|".join("%s:%d" % (k, id(v)) for k, v in sorted((images or {}).items()) if v is not None)
+        return "%s|%s|%s" % (tone_state_json, batch_mode, fixed_outputs) + "|" + ids
+
+    @classmethod
+    def execute(cls, tone_state_json="", batch_mode="first", fixed_outputs=True, images=None):
+        if batch_mode not in BATCH_MODES:
+            raise ValueError("batch_mode: expected one of %s." % (BATCH_MODES,))
+        imgs = []
+        for i in range(1, MAX_LAYERS + 1):
+            t = (images or {}).get("image_%d" % i)
+            if t is None or (hasattr(t, "shape") and t.shape[0] == 0):
+                imgs.append(None)
+            else:
+                imgs.append(to_rgb(t))
+        first = next((i for i, t in enumerate(imgs) if t is not None), -1)
+        if first < 0:
+            raise ValueError("ToneDeck: no input image — connect at least one 'image_N' input.")
+
+        layers_t, _active = parse_tone_state(tone_state_json)
+        results = []
+        for k in range(MAX_LAYERS):
+            img = imgs[k]
+            if img is None:
+                results.append(None)
+                continue
+            luts = tone_luts(layers_t[k] if k < len(layers_t) else None, img.device)
+            use = img[:1] if batch_mode == "first" else img
+            results.append(apply_tone_lut(use, luts))
+
+        dev = imgs[first].device
+        if not fixed_outputs:
+            while results and results[-1] is None:
+                results.pop()
+            return tuple(results)
+        for k in range(len(results)):
+            if results[k] is None:
+                results[k] = torch.zeros(1, 1, 1, 3, device=dev, dtype=torch.float32)
+        return tuple(results[:MAX_LAYERS])
+
 # ---------------------------------------------------------------- registration
-NODE_CLASS_MAPPINGS = {"CropDeck": CropDeck}
+NODE_CLASS_MAPPINGS = {"CropDeck": CropDeck, "ToneDeck": ToneDeck}
 
 # Serve image_crop_layers.js from the package root as /extensions/ComfyUI-CropLayers/...
 WEB_DIRECTORY = "./"

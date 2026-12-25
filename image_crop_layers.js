@@ -93,6 +93,14 @@ function serializeState(node) {
 function commitState(node) {
     const c = node.crop;
     if (!c) return;
+    if (c.tone) {
+        const jt = toneSerialize(node);
+        c.json = jt;
+        try { if (c.wState) c.wState.value = jt; } catch (_) {}
+        try { node.properties = node.properties || {}; node.properties.tone_deck_state = jt; } catch (_) {}
+        requestRedraw(node, true);
+        return;
+    }
     const json = serializeState(node);
     c.json = json;
     try { if (c.wState) c.wState.value = json; } catch (_) {}
@@ -169,7 +177,7 @@ function sourceNodeForInput(node, idx) {
 }
 function findImageSourceNode(node) {
     // deck nodes under native autogrow: index 0 is the "images" anchor, not an image
-    try { if (node.crop && node.crop.deck) { for (const sl of deckImageSlots(node)) { if (slotIsConnected(node, sl.i)) return sourceNodeForInput(node, sl.i); } return null; } } catch (_) {}
+    try { if (node.crop && (node.crop.deck || node.crop.tone)) { for (const sl of deckImageSlots(node)) { if (slotIsConnected(node, sl.i)) return sourceNodeForInput(node, sl.i); } return null; } } catch (_) {}
     return sourceNodeForInput(node, 0);
 }
 function deckInputUrl(node, i) { try { return nodeImageUrl(sourceNodeForInput(node, i | 0)); } catch (_) { return null; } }
@@ -415,6 +423,7 @@ function flashHint(node, text) {
 
 // ---------------------------------------------------------------- layout (single source of truth for draw + hit-test)
 function layoutOf(node) {
+    if (node.crop && node.crop.tone) return toneLayoutOf(node);
     if (node.crop && node.crop.deck) return deckLayoutOf(node);
     const W = Math.max((node.size && node.size[0]) || MIN_W, 320);
     const cw = Math.max(W - GUTTER, 200);   // content width, left of the slot-label gutter
@@ -515,8 +524,29 @@ function drawBtn(ctx, x, y, w, h, label, active) {
     ctx.textAlign = "center"; ctx.textBaseline = "middle";
     ctx.fillText(label, x + w / 2, y + h / 2 + 0.5);
 }
+// ---- output slot labels: "Layer N", words justified across a fixed-width block
+//      that is left-aligned in the gutter (built-in litegraph labels are silenced)
+function drawOutputLabels(node, ctx, L) {
+    if (node.flags && node.flags.collapsed) return;
+    const lx0 = L.W - GUTTER + 6;
+    ctx.font = "12px sans-serif"; ctx.textBaseline = "middle";
+    // justified block only as wide as the longest label — no big gaps between words
+    let lwW = 40;
+    try { lwW = Math.ceil(ctx.measureText("Layer 16").width) + 2; } catch (_) {}
+    (node.outputs || []).forEach((o, i) => {
+        let sy = null;
+        try { const p = node.getOutputPos(i); if (p && node.pos) sy = p[1] - node.pos[1]; } catch (_) {}
+        if (sy == null) return;
+        ctx.fillStyle = "#bbb";
+        ctx.textAlign = "left";
+        ctx.fillText("Layer", lx0, sy + 1);
+        ctx.textAlign = "right";
+        ctx.fillText(String(i + 1), lx0 + lwW, sy + 1);
+    });
+}
 function drawNodeUI(node, ctx, c) {
     if (!c || !c.state) return;
+    if (c.tone) { drawToneUI(node, ctx, c); return; }
     const L = layoutOf(node);
     const s = c.state;
     const zones = [];
@@ -652,25 +682,7 @@ function drawNodeUI(node, ctx, c) {
         }
     }
 
-    // ---- output slot labels: "Layer N", words justified across a fixed-width block
-    //      that is left-aligned in the gutter (built-in litegraph labels are silenced)
-    if (!(node.flags && node.flags.collapsed)) {
-        const lx0 = L.W - GUTTER + 6;
-        ctx.font = "12px sans-serif"; ctx.textBaseline = "middle";
-        // justified block only as wide as the longest label — no big gaps between words
-        let lwW = 40;
-        try { lwW = Math.ceil(ctx.measureText("Layer 16").width) + 2; } catch (_) {}
-        (node.outputs || []).forEach((o, i) => {
-            let sy = null;
-            try { const p = node.getOutputPos(i); if (p && node.pos) sy = p[1] - node.pos[1]; } catch (_) {}
-            if (sy == null) return;
-            ctx.fillStyle = "#bbb";
-            ctx.textAlign = "left";
-            ctx.fillText("Layer", lx0, sy + 1);
-            ctx.textAlign = "right";
-            ctx.fillText(String(i + 1), lx0 + lwW, sy + 1);
-        });
-    }
+    drawOutputLabels(node, ctx, L);
 
     // ---- popups (topmost zones; hit-tested first)
     const ROW = 18;
@@ -967,7 +979,11 @@ function deckRefreshPreview(node, force) {
     requestRedraw(node, true);
 }
 function refreshAnyPreview(node, force) {
-    try { if (node.crop && node.crop.deck) deckRefreshPreview(node, force); else refreshPreview(node, force); } catch (_) {}
+    try {
+        if (node.crop && node.crop.tone) toneRefreshPreview(node, force);
+        else if (node.crop && node.crop.deck) deckRefreshPreview(node, force);
+        else refreshPreview(node, force);
+    } catch (_) {}
 }
 // per-frame (throttled 2s) slot audit: catches anomalies that only exist at DRAW time —
 // stale boundingRect geometry, duplicate/missing concrete slots, overlapping positions.
@@ -1044,9 +1060,9 @@ function drawDeckExtras(node, ctx, c, zones) {
     }
     // ---- thumbnail block between the inputs and the content: vertical scrollable list;
     //      clicking a thumbnail assigns that input's image to the ACTIVE layer
-    const L = deckLayoutOf(node);
+    const L = c.tone ? toneLayoutOf(node) : deckLayoutOf(node);
     // thumbnail block: from the top button row down to the AR-grid bottom edge
-    const tbBottom = Math.max(L.arY + 4 * AR_BH + 3 * AR_GAP, L.H - 8);   // fill the node when the 16-slot column makes it taller
+    const tbBottom = c.tone ? (L.H - 8) : Math.max(L.arY + 4 * AR_BH + 3 * AR_GAP, L.H - 8);   // fill the node when the 16-slot column makes it taller
     const tr = { x: DECK_THUMB_X, y: L.refY, w: THUMB_W, h: Math.max(tbBottom - L.refY, 60) };
     ctx.fillStyle = "#101014";
     ctx.fillRect(tr.x, tr.y, tr.w, tr.h);
@@ -1169,17 +1185,412 @@ function initDeckNode(node) {
     node.size = [DECK_MIN_W, L.H];   // exact minimums (litegraph's own size is inflated by the 16 declared inputs)
 }
 
+// ================================================================ ToneDeck (curves editor)
+// Same positional slot model as CropDeck (input image_N <-> layer N <-> output Layer N),
+// but the canvas is a curves editor: per-layer lum/rgb/r/g/b curves, real adjusted preview.
+const TONE_NAME = "ToneDeck";
+const TONE_MODES = [["lum", "Brightness"], ["rgb", "RGB"], ["r", "Red"], ["g", "Green"], ["b", "Blue"]];
+
+function toneDefaultLayer(n) {
+    const id = () => [[0, 0], [1, 1]];
+    return { n: "Layer " + n, lum: id(), rgb: id(), r: id(), g: id(), b: id() };
+}
+function toneInvalidate(node) { try { if (node.crop) node.crop.toneCv = null; } catch (_) {} }
+
+function ensureToneLoaded(node) {
+    const c = node.crop;
+    if (!c || c.loaded) return;
+    c.loaded = true;
+    let raw = "";
+    try { raw = c.wState ? String(c.wState.value || "") : ""; } catch (_) {}
+    if (!raw) { try { raw = String((node.properties || {}).tone_deck_state || ""); } catch (_) {} }
+    let d = null;
+    if (raw) { try { d = JSON.parse(raw); } catch (_) { d = null; } }
+    const s = { v: 4, active: 0, layers: [] };
+    if (d && Array.isArray(d.layers)) {
+        for (let i = 0; i < d.layers.length && i < MAX_LAYERS; i++) {
+            const lr = d.layers[i] || {};
+            const lay = toneDefaultLayer(i + 1);
+            for (const k of ["lum", "rgb", "r", "g", "b"]) {
+                const pts = lr[k];
+                if (Array.isArray(pts) && pts.length >= 2 &&
+                    pts.every((p) => Array.isArray(p) && p.length === 2 && isFinite(+p[0]) && isFinite(+p[1]))) {
+                    lay[k] = pts.map((p) => [clamp(+p[0], 0, 1), clamp(+p[1], 0, 1)]);
+                }
+            }
+            s.layers.push(lay);
+        }
+        s.active = clamp(Number(d.active) | 0, 0, Math.max(s.layers.length - 1, 0));
+    }
+    c.state = s;
+}
+
+function toneSerialize(node) {
+    const s = st(node);
+    const rnd = (v) => Math.round(clamp(+v || 0, 0, 1) * 1e4) / 1e4;
+    const ser = (pts) => (pts || []).map((p) => [rnd(p[0]), rnd(p[1])]);
+    return JSON.stringify({
+        v: 4, active: s.active | 0,
+        layers: s.layers.map((L) => ({ lum: ser(L.lum), rgb: ser(L.rgb), r: ser(L.r), g: ser(L.g), b: ser(L.b) })),
+    });
+}
+
+// ---- LUT math (mirror of the Python backend: monotone cubic Hermite, Fritsch-Carlson)
+function curveToLut(points) {
+    let pts = (points || []).map((p) => [clamp(+p[0] || 0, 0, 1), clamp(+p[1] || 0, 0, 1)]);
+    pts.sort((a, b) => a[0] - b[0]);
+    const uniq = [];
+    for (const p of pts) { if (uniq.length && Math.abs(uniq[uniq.length - 1][0] - p[0]) < 1e-6) continue; uniq.push(p); }
+    pts = uniq.length ? uniq : [[0, 0], [1, 1]];
+    if (pts.length === 1) pts = [[0, pts[0][1]], [1, pts[0][1]]];
+    const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]), n = pts.length;
+    const dxs = [], ms = [];
+    for (let i = 0; i < n - 1; i++) { dxs.push(xs[i + 1] - xs[i]); ms.push(dxs[i] > 0 ? (ys[i + 1] - ys[i]) / dxs[i] : 0); }
+    const m = new Array(n).fill(0);
+    m[0] = ms[0]; m[n - 1] = ms[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+        if (ms[i - 1] * ms[i] <= 0) { m[i] = 0; }
+        else { const w1 = 2 * dxs[i] + dxs[i - 1], w2 = dxs[i] + 2 * dxs[i - 1]; m[i] = (w1 + w2) / (w1 / ms[i - 1] + w2 / ms[i]); }
+    }
+    const lut = new Uint8ClampedArray(256);
+    let seg = 0;
+    for (let j = 0; j < 256; j++) {
+        const x = j / 255;
+        if (x <= xs[0]) { lut[j] = Math.round(ys[0] * 255); continue; }
+        if (x >= xs[n - 1]) { lut[j] = Math.round(ys[n - 1] * 255); continue; }
+        while (seg < n - 2 && x > xs[seg + 1]) seg++;
+        const h = dxs[seg], t = h > 0 ? (x - xs[seg]) / h : 0, t2 = t * t, t3 = t2 * t;
+        const y = (2 * t3 - 3 * t2 + 1) * ys[seg] + (t3 - 2 * t2 + t) * h * m[seg] +
+                  (-2 * t3 + 3 * t2) * ys[seg + 1] + (t3 - t2) * h * m[seg + 1];
+        lut[j] = Math.round(clamp(y, 0, 1) * 255);
+    }
+    return lut;
+}
+function toneLuts(layer) {
+    // compose in the 8-bit domain: C_channel o RGB o Brightness (same as backend)
+    const bl = curveToLut(layer.lum), gl = curveToLut(layer.rgb);
+    const mk = (k) => { const cl = curveToLut(layer[k]); const out = new Uint8ClampedArray(256); for (let j = 0; j < 256; j++) out[j] = cl[gl[bl[j]]]; return out; };
+    return [mk("r"), mk("g"), mk("b")];
+}
+
+// ---- adjusted preview: source image with the active layer's curves applied (real look, no dimming)
+function tonePreviewCv(node) {
+    const c = node.crop;
+    if (!c || !c.preview || !c.preview.el) return null;
+    const act = activeLayer(node);
+    if (!act) return null;
+    const key = c.preview.url + "|" + JSON.stringify([act.lum, act.rgb, act.r, act.g, act.b]);
+    if (c.toneCv && c.toneCv.key === key) return c.toneCv.cv;
+    const el = c.preview.el;
+    const MAXS = 720;
+    const sc = Math.min(1, MAXS / Math.max(el.naturalWidth, el.naturalHeight));
+    const w = Math.max(1, Math.round(el.naturalWidth * sc)), h = Math.max(1, Math.round(el.naturalHeight * sc));
+    const cv = document.createElement("canvas");
+    cv.width = w; cv.height = h;
+    const cx = cv.getContext("2d", { willReadFrequently: true });
+    cx.drawImage(el, 0, 0, w, h);
+    try {
+        const id = cx.getImageData(0, 0, w, h), dta = id.data;
+        const luts = toneLuts(act);
+        for (let i = 0; i < dta.length; i += 4) { dta[i] = luts[0][dta[i]]; dta[i + 1] = luts[1][dta[i + 1]]; dta[i + 2] = luts[2][dta[i + 2]]; }
+        cx.putImageData(id, 0, 0);
+    } catch (_) {}
+    c.toneCv = { key: key, cv: cv };
+    return cv;
+}
+
+function toneRefreshPreview(node, force) {
+    const c = node.crop;
+    if (!c || !c.tone) return;
+    ensureThumbsLoaded(node);
+    const s = st(node);
+    // guarantee an identity-curve layer for EVERY materialized slot (backend mirrors this)
+    let changed = false;
+    for (const sl of deckImageSlots(node)) {
+        while (s.layers.length < sl.n) { s.layers.push(toneDefaultLayer(sl.n)); changed = true; }
+    }
+    if (changed) { syncOutputSlots(node); commitState(node); }
+    const slots = deckImageSlots(node);
+    let tgtN = -1;
+    if (s.layers.length) tgtN = clamp(s.active | 0, 0, s.layers.length - 1) + 1;
+    else for (const sl of slots) { if (slotIsConnected(node, sl.i)) { tgtN = sl.n; break; } }
+    const slTgt = slots.find((x) => x.n === tgtN);
+    const url = slTgt ? deckInputUrl(node, slTgt.i) : null;
+    if (url) {
+        const el = imgElCache.get(url);
+        if (el && el.naturalWidth > 0) {
+            c.preview = { url: url, el: el };
+            toneInvalidate(node);
+            requestRedraw(node, true);
+            return;
+        }
+        loadImg(url);                    // onload will refreshAnyPreview again
+    }
+    if (!url || !imgPending.has(url)) { c.preview = null; toneInvalidate(node); }
+    requestRedraw(node, true);
+}
+
+function toneLayoutOf(node) {
+    const W = Math.max((node.size && node.size[0]) || DECK_MIN_W, 320);
+    const offX = DECK_THUMB_X + THUMB_W + GAP - PAD;
+    const cw = Math.max(W - offX - GUTTER, 200);
+    const refY = deckTopY(node);
+    const modeY = refY + BTN_H + 4;                              // channel-mode button row
+    const area = { x: offX + PAD, y: modeY + BTN_H + 6, w: Math.max(cw - 2 * PAD, 120), h: CANVAS_H };
+    const hintY = area.y + area.h + 4;
+    let slotH = 23; try { slotH = Number(LiteGraph.NODE_SLOT_HEIGHT) || 23; } catch (_) {}
+    const colH = refY + (MAX_LAYERS - 1) * slotH + slotH * 0.5 + 12;
+    const H = Math.max(hintY + 16 + 8, colH);
+    return { W, cw, offX, refY, modeY, area, hintY, H };
+}
+
+function drawToneUI(node, ctx, c) {
+    const L = toneLayoutOf(node);
+    const zones = [];
+    c.ui.zones = zones;
+    drawDeckExtras(node, ctx, c, zones);   // input gutter + thumbnail block (tone-aware)
+    // ---- top row: Refresh Image | Reset Layer
+    const refW = Math.max(Math.floor((L.cw - 2 * PAD) / 2), 80);
+    drawBtn(ctx, L.offX + PAD, L.refY, refW, BTN_H, "Refresh Image");
+    zones.push({ id: "refresh", x: L.offX + PAD, y: L.refY, w: refW, h: BTN_H });
+    const rstX = L.offX + PAD + refW + 8;
+    const rstW = Math.max(L.offX + L.cw - PAD - rstX, 60);
+    drawBtn(ctx, rstX, L.refY, rstW, BTN_H, "Reset Layer");
+    zones.push({ id: "reset", x: rstX, y: L.refY, w: rstW, h: BTN_H });
+    // ---- channel-mode row: Brightness | RGB | Red | Green | Blue ... Reset Curve
+    const mode = String(c.ui.mode || "lum");
+    const rcW = 92;
+    const availW = L.cw - 2 * PAD - rcW - 8;
+    const bw = Math.max(Math.floor(availW / TONE_MODES.length), 50);
+    TONE_MODES.forEach((mm, i) => {
+        const x = L.offX + PAD + i * (bw + 2);
+        drawBtn(ctx, x, L.modeY, bw, BTN_H, mm[1], mode === mm[0]);
+        zones.push({ id: "tmode", x: x, y: L.modeY, w: bw, h: BTN_H, data: mm[0] });
+    });
+    const rcX = L.offX + L.cw - PAD - rcW;
+    drawBtn(ctx, rcX, L.modeY, rcW, BTN_H, "Reset Curve");
+    zones.push({ id: "resetcurve", x: rcX, y: L.modeY, w: rcW, h: BTN_H });
+    // ---- plot area: adjusted image as the background (real look), grid + curve on top
+    ctx.fillStyle = "#101014";
+    ctx.fillRect(L.area.x, L.area.y, L.area.w, L.area.h);
+    const pv = tonePreviewCv(node);
+    if (pv) {
+        const s2 = Math.min(L.area.w / pv.width, L.area.h / pv.height);
+        const dw = pv.width * s2, dh = pv.height * s2;
+        ctx.drawImage(pv, L.area.x + (L.area.w - dw) / 2, L.area.y + (L.area.h - dh) / 2, dw, dh);
+    } else {
+        ctx.fillStyle = "#777"; ctx.font = "12px sans-serif";
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText("No image — connect an image input", L.area.x + L.area.w / 2, L.area.y + L.area.h / 2);
+    }
+    const act = activeLayer(node);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(L.area.x, L.area.y, L.area.w, L.area.h); ctx.clip();
+    const PX = (u) => L.area.x + u * L.area.w;
+    const PY = (v) => L.area.y + (1 - v) * L.area.h;
+    ctx.strokeStyle = "rgba(255,255,255,0.28)"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
+    for (let g = 1; g < 4; g++) {
+        ctx.beginPath(); ctx.moveTo(PX(g / 4), L.area.y); ctx.lineTo(PX(g / 4), L.area.y + L.area.h); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(L.area.x, PY(g / 4)); ctx.lineTo(L.area.x + L.area.w, PY(g / 4)); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    if (act) {
+        const lut = curveToLut(act[mode] || [[0, 0], [1, 1]]);
+        ctx.strokeStyle = "#ffd24a"; ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        for (let j = 0; j < 256; j++) { const x = PX(j / 255), y = PY(lut[j] / 255); if (j === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+        ctx.stroke();
+        for (const p of (act[mode] || [])) {
+            ctx.beginPath();
+            ctx.arc(PX(clamp(+p[0], 0, 1)), PY(clamp(+p[1], 0, 1)), 4, 0, Math.PI * 2);
+            ctx.fillStyle = "#ffd24a"; ctx.fill();
+            ctx.strokeStyle = "#000"; ctx.lineWidth = 1; ctx.stroke();
+        }
+    }
+    ctx.restore();
+    ctx.strokeStyle = "#444";
+    ctx.strokeRect(L.area.x + 0.5, L.area.y + 0.5, L.area.w - 1, L.area.h - 1);
+    zones.push({ id: "plot", x: L.area.x, y: L.area.y, w: L.area.w, h: L.area.h });
+    drawOutputLabels(node, ctx, L);
+    // ---- hint line
+    ctx.font = "11px sans-serif"; ctx.textBaseline = "top";
+    const hint = c.ui.hint;
+    if (hint && Date.now() < hint.until) {
+        ctx.fillStyle = "#ffd24a"; ctx.textAlign = "center";
+        ctx.fillText(hint.text, L.offX + L.cw / 2, L.hintY);
+    } else {
+        ctx.fillStyle = "#777"; ctx.textAlign = "left";
+        ctx.fillText("Click: add point  •  Drag: move  •  DblClick / Alt+Click: remove", L.area.x + 2, L.hintY);
+    }
+}
+
+// ---- curve point editing
+function tonePointXY(node, p) {
+    const L = toneLayoutOf(node);
+    return [clamp((p[0] - L.area.x) / Math.max(L.area.w, 1), 0, 1),
+            clamp(1 - (p[1] - L.area.y) / Math.max(L.area.h, 1), 0, 1)];
+}
+function toneHitPoint(node, p) {
+    const c = node.crop, L = toneLayoutOf(node);
+    const act = activeLayer(node);
+    if (!act) return -1;
+    const mode = String(c.ui.mode || "lum");
+    const pts = act[mode] || [];
+    for (let i = 0; i < pts.length; i++) {
+        const dx = L.area.x + clamp(+pts[i][0], 0, 1) * L.area.w - p[0];
+        const dy = L.area.y + (1 - clamp(+pts[i][1], 0, 1)) * L.area.h - p[1];
+        if (dx * dx + dy * dy <= 64) return i;
+    }
+    return -1;
+}
+function tonePointDown(node, p) {
+    const c = node.crop;
+    const act = activeLayer(node);
+    if (!act) return;
+    const mode = String(c.ui.mode || "lum");
+    const pts = act[mode] || (act[mode] = []);
+    let hit = toneHitPoint(node, p);
+    if (hit < 0) {
+        const uv = tonePointXY(node, p);
+        pts.push(uv);
+        pts.sort((a, b) => a[0] - b[0]);
+        hit = pts.indexOf(uv);
+        if (hit < 0) hit = pts.length - 1;
+    }
+    commitState(node);
+    requestRedraw(node, true);
+    beginDrag(node, {}, (ev) => {
+        try {
+            const cv2 = app && app.canvas;
+            if (!cv2 || !node.pos || !cv2.graph_mouse) return;
+            const gm = cv2.graph_mouse;
+            const uv = tonePointXY(node, [gm[0] - node.pos[0], gm[1] - node.pos[1]]);
+            const cur = activeLayer(node);
+            if (!cur || !cur[mode]) return;
+            const q = cur[mode][hit];
+            if (!q) return;
+            q[0] = uv[0]; q[1] = uv[1];
+            cur[mode].sort((a, b) => a[0] - b[0]);
+            hit = cur[mode].indexOf(q);
+            toneInvalidate(node);
+        } catch (_) {}
+    });
+}
+function toneRemovePoint(node, p) {
+    const c = node.crop;
+    const act = activeLayer(node);
+    if (!act) return;
+    const mode = String(c.ui.mode || "lum");
+    const pts = act[mode] || [];
+    const hit = toneHitPoint(node, p);
+    if (hit < 0) { flashHint(node, "No curve point under the cursor"); return; }
+    if (pts.length <= 2) { flashHint(node, "Curve needs at least 2 points"); return; }
+    pts.splice(hit, 1);
+    commitState(node);
+    requestRedraw(node, true);
+}
+function resetToneCurve(node) {
+    const act = activeLayer(node);
+    if (!act) return;
+    const mode = String(node.crop.ui.mode || "lum");
+    act[mode] = [[0, 0], [1, 1]];
+    commitState(node); toneInvalidate(node); requestRedraw(node, true);
+}
+function resetToneLayer(node) {
+    const act = activeLayer(node);
+    if (!act) return;
+    for (const k of ["lum", "rgb", "r", "g", "b"]) act[k] = [[0, 0], [1, 1]];
+    commitState(node); toneInvalidate(node); requestRedraw(node, true);
+}
+
+function attachToneMouse(node) {
+    node.onMouseDown = function (e, localPos, canvas) {
+        try {
+            const c = node.crop;
+            if (!c || !c.state || !localPos) return false;
+            const p = [localPos[0], localPos[1]];
+            const zones = c.ui.zones || [];
+            if (e && e.button === 2) {           // right-click: remove a curve point
+                const pz = zones.find((z) => z.id === "plot");
+                if (pz && inZ(pz, p)) { toneRemovePoint(node, p); return true; }
+                return false;
+            }
+            for (let i = zones.length - 1; i >= 0; i--) {
+                const z = zones[i];
+                if (!inZ(z, p)) continue;
+                if (z.id === "refresh") { refreshImageNode(node); return true; }
+                if (z.id === "reset") { resetToneLayer(node); return true; }
+                if (z.id === "resetcurve") { resetToneCurve(node); return true; }
+                if (z.id === "tmode") { c.ui.mode = String(z.data); requestRedraw(node, true); return true; }
+                if (z.id === "thumb") {
+                    const stT = c.state;
+                    if (!stT) return true;
+                    stT.active = z.data | 0; commitState(node);
+                    toneRefreshPreview(node, true);
+                    requestRedraw(node, true);
+                    return true;
+                }
+                if (z.id === "thumbsb") {
+                    const d = { sy: Number(c.ui.thumbScroll) || 0, cy: e.clientY };
+                    const tw = Math.max(1, Number(z.data.trackH) - Number(z.data.thumbH));
+                    const ms = Number(z.data.maxScroll) || 0;
+                    beginDrag(node, d, (ev) => {
+                        c.ui.thumbScroll = clamp(d.sy + ((ev.clientY - d.cy) / (dsScale() * tw)) * ms, 0, ms);
+                        requestRedraw(node, true);
+                    });
+                    return true;
+                }
+                if (z.id === "plot") {
+                    // point removal without the context menu: double-click or Alt+click
+                    const nowT = Date.now();
+                    const lc = c.ui._lastClick;
+                    const isDbl = !!(lc && (nowT - lc.t) < 350 && Math.abs(lc.x - p[0]) < 6 && Math.abs(lc.y - p[1]) < 6);
+                    c.ui._lastClick = { t: nowT, x: p[0], y: p[1] };
+                    if (isDbl || (e && e.altKey)) { toneRemovePoint(node, p); return true; }
+                    tonePointDown(node, p);
+                    return true;
+                }
+            }
+            return false;
+        } catch (_) { return false; }
+    };
+}
+
+function initToneNode(node) {
+    if (node.crop) return;
+    const c = node.crop = {
+        state: { v: 4, active: 0, layers: [] },
+        ui: { zones: [], mode: "lum", hint: null, lastDraw: 0, thumbScroll: 0 },
+        preview: null, loaded: false, json: "", tone: true,
+    };
+    for (const w of (node.widgets || [])) {
+        const n = w.name;
+        if (n === "tone_state_json") { c.wState = w; w.hidden = true; }
+        else if (["batch_mode", "fixed_outputs"].indexOf(n) >= 0) { w.hidden = true; }
+    }
+    ensureToneLoaded(node);
+    syncDeckInputs(node);
+    syncOutputSlots(node);
+    const L = toneLayoutOf(node);
+    node.size = [DECK_MIN_W, L.H];
+    attachToneMouse(node);
+    cropNodes.push(node);
+    while (cropNodes.length > 64) cropNodes.shift();
+    toneRefreshPreview(node, true);
+}
+
 // ---------------------------------------------------------------- registration
 app.registerExtension({
     name: "ImageCropLayers",
     async beforeRegisterNodeDef(nodeType, nodeData) {
         const isDeck = nodeData.name === DECK_NAME;
-        if (!isDeck && nodeData.name !== NODE_NAME) return;
+        const isTone = nodeData.name === TONE_NAME;
+        if (!isDeck && !isTone && nodeData.name !== NODE_NAME) return;
 
         const origCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             const r = origCreated ? origCreated.apply(this, arguments) : undefined;
-            try { if (isDeck) initDeckNode(this); else initCropNode(this); } catch (err) { console.error("[ImageCropLayers] init:", err); }
+            try { if (isTone) initToneNode(this); else if (isDeck) initDeckNode(this); else initCropNode(this); } catch (err) { console.error("[ImageCropLayers] init:", err); }
             return r;
         };
 
@@ -1192,7 +1603,7 @@ app.registerExtension({
                 if (this.crop) {
                     const L = layoutOf(this);
                     // CropDeck declares 16 inputs -> litegraph's own size is inflated; use exact minimums
-                    if (this.crop.deck) return [DECK_MIN_W, L.H];
+                    if (this.crop.deck || this.crop.tone) return [DECK_MIN_W, L.H];
                     return [Math.max(Number(r && r[0]) || 0, MIN_W), Math.max(Number(r && r[1]) || 0, L.H)];
                 }
             } catch (_) {}
@@ -1205,7 +1616,7 @@ app.registerExtension({
             try {
                 if (this.crop) {
                     const L = layoutOf(this);
-                    const w = Math.max(Number(this.size && this.size[0]) || 0, this.crop.deck ? DECK_MIN_W : MIN_W);
+                    const w = Math.max(Number(this.size && this.size[0]) || 0, (this.crop.deck || this.crop.tone) ? DECK_MIN_W : MIN_W);
                     const h = Math.max(Number(this.size && this.size[1]) || 0, L.H);
                     if (w !== Number(this.size && this.size[0]) || h !== Number(this.size && this.size[1])) this.setSize([w, h]);
                 }
@@ -1240,14 +1651,16 @@ app.registerExtension({
                 if (this.crop) {
                     // saved workflows may carry the old narrow width: re-apply minimums
                     try {
-                        this.size[0] = Math.max(Number(this.size && this.size[0]) || 0, this.crop.deck ? DECK_MIN_W : MIN_W);
+                        this.size[0] = Math.max(Number(this.size && this.size[0]) || 0, (this.crop.deck || this.crop.tone) ? DECK_MIN_W : MIN_W);
                         this.size[1] = Math.max(Number(this.size && this.size[1]) || 0, layoutOf(this).H);
                     } catch (_) {}
-                    this.crop.loaded = false;
-                    ensureLoaded(this);
+                    if (!this.crop.tone) {
+                        this.crop.loaded = false;
+                        ensureLoaded(this);
+                    }
                     syncOutputSlots(this);   // slot count follows the saved layer count
-                    if (this.crop.deck) syncDeckInputs(this);
-                    clampAllBoxes(this);
+                    if (this.crop.deck || this.crop.tone) syncDeckInputs(this);
+                    if (!this.crop.tone) clampAllBoxes(this);
                     refreshAnyPreview(this, true);
                     requestRedraw(this, true);
                 }
