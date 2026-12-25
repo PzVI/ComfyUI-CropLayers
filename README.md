@@ -81,4 +81,4 @@ Restart ComfyUI. No dependencies beyond stock ComfyUI (torch + torchvision).
 ## License
 
 - **Code** (`__init__.py`, `image_crop_layers.js`) — [MIT](LICENSE): free to use, modify and distribute; the copyright notice must be preserved.
-- **Screenshots & images** (`CropBoard.jpg`, `CropDeck.jpg`) — [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): **non-commercial use only**, with attribution (credit «PzVI / ComfyUI-CropLayers» with a link to this repository). Commercial use of the images requires separate permission from the author.
+- **Screenshots & images** (`CropDeck.png`) — [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): **non-commercial use only**, with attribution (credit «PzVI / ComfyUI-CropLayers» with a link to this repository). Commercial use of the images requires separate permission from the author.
