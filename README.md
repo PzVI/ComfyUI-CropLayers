@@ -12,9 +12,18 @@ then get every frame as a separate full-resolution IMAGE output.
 Category: `image/crop/layers`
 ## Screenshots
 
+<<<<<<< Updated upstream
 ![CropBoard — interactive multi-layer cropper: canvas preview, per-layer frames and controls](CropBoard.jpg)
 
 ![CropDeck — multi-input deck: native auto-growing image inputs with the thumbnail panel and per-layer source assignment](CropDeck.jpg)
+=======
+## Screenshots
+
+![CropBoard — interactive multi-layer cropper: canvas preview, per-layer frames and controls](CropBoard.jpg)
+
+![CropDeck — multi-input deck: native auto-growing image inputs with the thumbnail panel and per-layer source assignment](CropDeck.jpg)
+
+>>>>>>> Stashed changes
 ---
 
 

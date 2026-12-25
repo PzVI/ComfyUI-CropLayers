@@ -444,7 +444,9 @@ function deckLayoutOf(node) {
     const cw = Math.max(W - offX - GUTTER, 200);      // content width
     const refY = deckTopY(node);                      // thumbnail + content start at the first slot's level
     const y0 = refY + BTN_H + 4;
-    const area = { x: offX + PAD, y: y0 + BTN_H + 6, w: Math.max(cw - 2 * PAD, 120), h: CANVAS_H };
+    // v7.2: canvas starts right under the Refresh/Reset row — the old layer-row band
+    // (y0 + BTN_H + 6) is dead space in CropDeck; fold it into the canvas height.
+    const area = { x: offX + PAD, y: refY + BTN_H + 6, w: Math.max(cw - 2 * PAD, 120), h: CANVAS_H + (y0 + BTN_H + 6) - (refY + BTN_H + 6) };
     const ctrlY = area.y + area.h + 4;
     const arY = ctrlY + BTN_H + 4;
     // static-16: the always-present 16-slot input column must fit inside the node box
@@ -530,21 +532,7 @@ function drawNodeUI(node, ctx, c) {
     const rstW = Math.max(L.offX + L.cw - PAD - rstX, 60);   // from the center to the right edge of the canvas
     drawBtn(ctx, rstX, L.refY, rstW, BTN_H, "Reset Layer");
     zones.push({ id: "reset", x: rstX, y: L.refY, w: rstW, h: BTN_H });
-    // ---- row 2: Add Layer | layer selector | Delete Layer (proportional to node width)
     const act = activeLayer(node);
-    const awR = L.cw - 2 * PAD;
-    const gapR = 8;
-    const baseW = [90, 140, 110];
-    const sumW = baseW[0] + baseW[1] + baseW[2];
-    const wR = baseW.map((b) => Math.floor((awR - 2 * gapR) * b / sumW));
-    wR[2] = awR - 2 * gapR - wR[0] - wR[1];               // exact fill to the right edge
-    const xR = [L.offX + PAD, L.offX + PAD + wR[0] + gapR, L.offX + PAD + wR[0] + wR[1] + 2 * gapR];
-    drawBtn(ctx, xR[0], L.y0, wR[0], BTN_H, "Add Layer");
-    zones.push({ id: "addl", x: xR[0], y: L.y0, w: wR[0], h: BTN_H });
-    drawBtn(ctx, xR[1], L.y0, wR[1], BTN_H, ((act && act.n) || "\u2014") + " \u25BE");
-    zones.push({ id: "lsel", x: xR[1], y: L.y0, w: wR[1], h: BTN_H });
-    drawBtn(ctx, xR[2], L.y0, wR[2], BTN_H, "Delete Layer");
-    zones.push({ id: "delete", x: xR[2], y: L.y0, w: wR[2], h: BTN_H });
 
     // ---- canvas area with preview + axis-aligned frames
     ctx.fillStyle = "#101014";
@@ -573,7 +561,7 @@ function drawNodeUI(node, ctx, c) {
         ctx.fillStyle = "#777";
         ctx.font = "12px sans-serif";
         ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillText(c.deck ? "No image — click a thumbnail to assign it" : "No image — connect an IMAGE input", L.area.x + L.area.w / 2, L.area.y + L.area.h / 2);
+        ctx.fillText(c.deck ? "No image — connect an image input" : "No image — connect an IMAGE input", L.area.x + L.area.w / 2, L.area.y + L.area.h / 2);
     }
 
     if (fit) {
@@ -703,10 +691,6 @@ function drawNodeUI(node, ctx, c) {
             zones.push({ id: zid, x: mx, y: my + i * ROW, w: mw, h: ROW, data: it.data });
         }
     };
-    if (c.ui.lselOpen) {
-        menu(xR[1], L.y0 + BTN_H + 2, 160,
-             s.layers.map((Ly, i) => ({ label: Ly.n, data: i, active: i === (s.active | 0) })), "lseli", 1);
-    }
 }
 
 // ---------------------------------------------------------------- mouse (pointer-event drag with triple end-drag safety)
@@ -760,38 +744,16 @@ function attachMouse(node) {
             const p = [localPos[0], localPos[1]];
             const zones = c.ui.zones || [];
 
-            // popups first (topmost); any click outside an item just closes them
-            if (c.ui.lselOpen) {
-                for (let i = zones.length - 1; i >= 0; i--) {
-                    const z = zones[i];
-                    if (z.id === "lseli" && inZ(z, p)) {
-                        c.state.active = z.data | 0; commitState(node);
-                        // CropDeck: the preview must follow the new layer's OWN source image
-                        if (c.deck) deckRefreshPreview(node, true); else rebuildView(node, false);
-                        c.ui.lselOpen = false;
-                        requestRedraw(node, true);
-                        return true;
-                    }
-                }
-                c.ui.lselOpen = false;
-                requestRedraw(node, true);
-                return true;
-            }
-
             for (let i = zones.length - 1; i >= 0; i--) {
                 const z = zones[i];
                 if (!inZ(z, p)) continue;
-                if (z.id === "delete") { deleteLayer(node); return true; }
-                if (z.id === "addl") { addLayer(node); return true; }
-                if (z.id === "lsel") { c.ui.lselOpen = true; requestRedraw(node, true); return true; }
                 if (z.id === "rotate") { rotatePlus90(node); return true; }
                 if (z.id === "reset") { resetLayer(node); return true; }
                 if (z.id === "refresh") { if (node.crop && node.crop.deck) refreshDeckImage(node); else refreshImageNode(node); return true; }
-                if (z.id === "thumb") {   // CropDeck: assign this input's image to the ACTIVE layer
-                    const actS = activeLayer(node);
-                    if (!actS) return true;
-                    actS.src = z.data | 0;
-                    commitState(node);
+                if (z.id === "thumb") {   // v7: switch editing to this slot's layer (positional)
+                    const stT = node.crop && node.crop.state;
+                    if (!stT) return true;
+                    stT.active = z.data | 0; commitState(node);
                     deckRefreshPreview(node, true);
                     requestRedraw(node, true);
                     return true;
@@ -910,7 +872,7 @@ function firstConnectedInput(node) {
 }
 // version banner: proves which build of this file the browser actually runs
 // (custom-node JS is cached aggressively — a stale bundle shows NO banner)
-try { if (!window.__cropLayersBanner) { window.__cropLayersBanner = 1; console.log("[ImageCropLayers] autogrow-native (v6.5 no-inactive-frames) loaded"); } } catch (_) {}
+try { if (!window.__cropLayersBanner) { window.__cropLayersBanner = 1; console.log("[ImageCropLayers] positional v7 loaded"); } } catch (_) {}
 
 function deckImageSlots(node) {
     // real image inputs under native autogrow are named "images.image_N"; the legacy
@@ -967,34 +929,34 @@ function deckRefreshPreview(node, force) {
     if (!c) return;
     ensureThumbsLoaded(node);
     const s = st(node);
-    // auto-assign: layers without a source take the first connected input
-    let changed = false;
-    const fc = firstConnectedInput(node);
-    for (const L of s.layers) { if (!(Number(L.src) >= 0) && fc >= 0) { L.src = fc; changed = true; } }
-    if (changed) commitState(node);
-    // bootstrap: no layers yet -> create Layer 1 from the first connected input's image
-    if (!s.layers.length && fc >= 0) {
-        const urlF = deckInputUrl(node, deckIdxForSrc(node, fc));
-        const elF = urlF ? imgElCache.get(urlF) : null;
-        if (elF && elF.naturalWidth > 0) {
-            c.preview = { url: urlF, el: elF };
-            addDefaultLayer(node, fc);
-            rebuildView(node, true);
-            requestRedraw(node, true);
-            return;
-        }
+    // v7.1: resolve the ACTIVE slot's image FIRST — no chicken-and-egg with layers.
+    // Positional model: active layer index i <-> input slot image_(i+1).
+    const slots = deckImageSlots(node);
+    let tgtN = -1;
+    if (s.layers.length) {
+        tgtN = clamp(s.active | 0, 0, s.layers.length - 1) + 1;
+    } else {
+        // bootstrap: no layers yet -> preview the first CONNECTED slot
+        for (const sl of slots) { if (slotIsConnected(node, sl.i)) { tgtN = sl.n; break; } }
     }
-    const act = activeLayer(node);
-    const srcIdx = (act && Number(act.src) >= 0) ? (act.src | 0) : -1;
-    const url = srcIdx >= 0 ? deckInputUrl(node, deckIdxForSrc(node, srcIdx)) : null;
+    // direct lookup by slot number (deckIdxForSrc uses 0-based src semantics -> off-by-one here)
+    const slTgt = slots.find((x) => x.n === tgtN);
+    const url = slTgt ? deckInputUrl(node, slTgt.i) : null;
     if (url) {
         const el = imgElCache.get(url);
         if (el && el.naturalWidth > 0) {
             c.preview = { url, el };
-            // clamp ONLY the active layer: other layers' boxes live in their OWN image's space
+            // real dims now known: guarantee a default full-frame layer for EVERY slot
+            let changed = false;
+            for (const sl of slots) {
+                while (s.layers.length < sl.n) {
+                    s.layers.push({ n: "Layer " + sl.n, x: 0, y: 0, w: el.naturalWidth, h: el.naturalHeight, a: 0, r: 0, ar: "Free", px: 0, py: 0, z: 1 });
+                    changed = true;
+                }
+            }
+            if (changed) { syncOutputSlots(node); commitState(node); }
             const actL = activeLayer(node);
             if (actL) { const vdA = viewDimsOf(el, actL.r); if (vdA) clampBox(actL, vdA); }
-            if (!s.layers.length) addDefaultLayer(node, srcIdx);
             rebuildView(node, force);
             requestRedraw(node, true);
             return;
@@ -1103,21 +1065,14 @@ function drawDeckExtras(node, ctx, c, zones) {
     // a single placeholder row keeps the block usable when nothing is connected.
     const sNow = st(node);
     const slots = deckImageSlots(node);
-    const rows = [];
-    for (const sl of slots) {
-        let used = false;
-        used = slotIsConnected(node, sl.i);
-        if (!used) for (const Ly of sNow.layers) { if (Number(Ly.src) >= 0 && (Ly.src | 0) === (sl.n - 1)) { used = true; break; } }
-        if (used) rows.push(sl);
-    }
-    if (!rows.length && slots.length) rows.push(slots[0]);
+    const rows = slots.slice();   // v7: every materialized slot gets a row (empty ones show placeholders)
     rows.forEach((sl) => {
         const i = sl.i; const srcN = sl.n - 1;
         const inp = node.inputs[i];
         totalH += ROW_H + 4;
         const ry = yCur;
         if (ry + ROW_H > tr.y + 2 && ry < tr.y + tr.h - 2) {
-            const on = act && (act.src | 0) === srcN;
+            const on = (sNow.active | 0) === srcN;
             ctx.fillStyle = on ? "#3a3a4a" : "#1c1c22";
             ctx.fillRect(tr.x + 6, ry, tr.w - 12, ROW_H);
             ctx.strokeStyle = on ? "#ffd24a" : "#444";
@@ -1168,12 +1123,12 @@ function hideOutputLabels(node) {
     }
 }
 function syncOutputSlots(node) {
-    // output slots follow the layer count: "Layer N" appears with each added layer.
+    // v7 positional model: ALL output slots always exist; empty layers keep placeholders.
     // removeOutput() disconnects that slot's links and fixes origin_slot indices;
     // links on remaining slots travel with their slot objects, so their content
     // stays consistent (slot k always renders layers[k]).
     const s = st(node);
-    const target = clamp(s.layers.length | 0, 1, MAX_LAYERS);
+    const target = MAX_LAYERS;
     try {
         while ((node.outputs || []).length < target) node.addOutput("Layer " + (node.outputs.length + 1), "IMAGE");
         while (node.outputs.length > target) node.removeOutput(node.outputs.length - 1);

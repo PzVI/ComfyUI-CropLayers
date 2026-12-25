@@ -195,77 +195,6 @@ def crop_layer_tensor(t, layer, img_a, img_r, node_ratio_name="Free",
     out = F.grid_sample(t, grid, mode=interpolation, padding_mode="zeros", align_corners=False)
     return out.permute(0, 2, 3, 1).contiguous()              # [B,h,w,C]
 
-class ImageCropLayers:
-    """Interactive multi-layer crop with AXIS-ALIGNED frames. The image itself is
-    rotated (slider + Rotate+90) for alignment; state lives in `crop_state_json`
-    (compact JSON committed by the UI on mouse-up) so it survives workflow
-    save/load and reaches the API prompt; the real crop runs here on FULL-RES."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "crop_state_json": ("STRING", {"default": "", "multiline": True}),
-                "aspect_ratio": (list(ASPECT_RATIOS.keys()), {"default": "Free"}),
-            },
-            "optional": {
-                "batch_mode": (list(BATCH_MODES), {"default": "first"}),
-                "interpolation": (list(INTERPOLATIONS), {"default": "bilinear"}),
-                "output_max_side": ("INT", {"default": 0, "min": 0, "max": 65536}),
-                "round_to_multiple": ("INT", {"default": 0, "min": 0, "max": 4096}),
-                "fixed_outputs": ("BOOLEAN", {"default": True}),
-            },
-        }
-
-    RETURN_NAMES = tuple("Layer %d" % i for i in range(1, MAX_LAYERS + 1))
-    RETURN_TYPES = ("IMAGE",) * MAX_LAYERS
-    FUNCTION = "execute"
-    CATEGORY = "image/crop/layers"
-    DESCRIPTION = "Interactive multi-layer crop; axis-aligned frames over a rotatable image preview; black padding outside the image."
-
-    @classmethod
-    def IS_CHANGED(cls, image, crop_state_json, aspect_ratio="Free", batch_mode="first",
-                   interpolation="bilinear", output_max_side=0, round_to_multiple=0, fixed_outputs=True):
-        # geometry changes are committed into crop_state_json -> cache resets with it
-        return "%s|%s|%s|%s|%s|%s|%s" % (id(image), crop_state_json, aspect_ratio, batch_mode,
-                                      interpolation, (output_max_side, round_to_multiple), fixed_outputs)
-
-    def execute(self, image, crop_state_json, aspect_ratio="Free", batch_mode="first",
-                interpolation="bilinear", output_max_side=0, round_to_multiple=0, fixed_outputs=True):
-        if image is None or (hasattr(image, "shape") and image.shape[0] == 0):
-            raise ValueError("image: input is empty — connect an image source to the 'image' input.")
-        if batch_mode not in BATCH_MODES:
-            raise ValueError("batch_mode: expected one of %s." % (BATCH_MODES,))
-        if interpolation not in INTERPOLATIONS:
-            raise ValueError("interpolation: expected one of %s." % (INTERPOLATIONS,))
-
-        img = to_rgb(image)
-        if batch_mode == "first":
-            img = img[:1]
-        B, H, W, _ = img.shape
-
-        layers, _active, img_a, img_r = parse_state(crop_state_json, W, H)
-        results = []
-        if not layers:
-            # empty/never-committed state: friendly fallback = one full-frame crop
-            layers = [{"name": "full", "x": 0.0, "y": 0.0, "w": float(W), "h": float(H)}]
-
-        for lr in layers:
-            if lr["w"] <= 0 or lr["h"] <= 0:
-                raise ValueError("crop layer '%s': zero/negative geometry (%gx%g)." % (lr["name"], lr["w"], lr["h"]))
-            results.append(crop_layer_tensor(img, lr, img_a, img_r, node_ratio_name=aspect_ratio,
-                                             interpolation=interpolation,
-                                             max_side=int(output_max_side), round_m=int(round_to_multiple)))
-
-        if not fixed_outputs:
-            return tuple(results)
-
-        # fixed-maximum outputs: unused slots get a MINIMAL zero placeholder [1,1,1,3]
-        while len(results) < MAX_LAYERS:
-            results.append(torch.zeros(1, 1, 1, 3, device=img.device, dtype=torch.float32))
-        return tuple(results[:MAX_LAYERS])
-
 class CropDeck(io.ComfyNode):
     """Multi-input sibling of ImageCropLayers: 16 optional image inputs declared via the
     native io.Autogrow group (same mechanism as core TextEncodeQwenImage21) so the
@@ -319,6 +248,9 @@ class CropDeck(io.ComfyNode):
         if interpolation not in INTERPOLATIONS:
             raise ValueError("interpolation: expected one of %s." % (INTERPOLATIONS,))
 
+        # POSITIONAL MODEL (v7): layer k (0-based) <-> input image_(k+1) <-> output "Layer k+1".
+        # No manual add/delete and no per-layer src: connecting an image creates its layer,
+        # disconnecting keeps the slot (empty placeholder out; geometry preserved in state).
         imgs = []
         for i in range(1, MAX_LAYERS + 1):
             t = (images or {}).get("image_%d" % i)
@@ -326,50 +258,39 @@ class CropDeck(io.ComfyNode):
                 imgs.append(None)
             else:
                 imgs.append(to_rgb(t))
-        connected = [i for i, t in enumerate(imgs) if t is not None]
-        if not connected:
+        first = next((i for i, t in enumerate(imgs) if t is not None), -1)
+        if first < 0:
             raise ValueError("CropDeck: no input image — connect at least one 'image_N' input.")
 
-        # layer count comes from the state parsed against the first image; each layer
-        # is then re-parsed in ITS OWN source's view space (source sizes may differ)
-        t0 = imgs[connected[0]]
-        _, H0, W0, _ = t0.shape
-        layers0, _a0, _r0 = parse_state(crop_state_json, W0, H0)[0], 0.0, 0
-        if not layers0:
-            layers0 = [{"name": "full"}]
-
         results = []
-        for k in range(min(len(layers0), MAX_LAYERS)):
-            src = int(layers0[k].get("src", -1))
-            if src < 0:
-                src = connected[0]          # unassigned -> first connected input
-            elif src >= len(imgs) or imgs[src] is None:
-                raise ValueError("CropDeck: layer %d references image_%d which is not connected."
-                                 % (k + 1, src + 1))
-            img = imgs[src]
+        for k in range(MAX_LAYERS):
+            img = imgs[k]
+            if img is None:
+                results.append(None)          # empty slot -> placeholder / trimmed below
+                continue
             Bk, Hk, Wk, _ = img.shape
             layers_k, _active2, img_a, img_r = parse_state(crop_state_json, Wk, Hk)
-            if not layers_k:
-                layers_k = [{"name": "full", "x": 0.0, "y": 0.0, "w": float(Wk), "h": float(Hk)}]
-            lr = layers_k[k] if k < len(layers_k) else layers_k[-1]
-            if lr["w"] <= 0 or lr["h"] <= 0:
-                raise ValueError("crop layer '%s': zero/negative geometry (%gx%g)." % (lr["name"], lr["w"], lr["h"]))
+            lr = layers_k[k] if k < len(layers_k) else None
+            if not lr or float(lr.get("w", 0)) <= 0 or float(lr.get("h", 0)) <= 0:
+                # no stored geometry yet -> full-frame default crop (auto-created layer)
+                lr = {"name": "full", "x": 0.0, "y": 0.0, "w": float(Wk), "h": float(Hk)}
             use = img[:1] if batch_mode == "first" else img
             results.append(crop_layer_tensor(use, lr, img_a, img_r, node_ratio_name=aspect_ratio,
                                              interpolation=interpolation,
                                              max_side=int(output_max_side), round_m=int(round_to_multiple)))
 
+        dev = imgs[first].device
         if not fixed_outputs:
+            while results and results[-1] is None:
+                results.pop()
             return tuple(results)
-
-        # fixed-maximum outputs: unused slots get a MINIMAL zero placeholder [1,1,1,3]
-        dev = t0.device
-        while len(results) < MAX_LAYERS:
-            results.append(torch.zeros(1, 1, 1, 3, device=dev, dtype=torch.float32))
+        for k in range(len(results)):
+            if results[k] is None:
+                results[k] = torch.zeros(1, 1, 1, 3, device=dev, dtype=torch.float32)
         return tuple(results[:MAX_LAYERS])
 
 # ---------------------------------------------------------------- registration
-NODE_CLASS_MAPPINGS = {"ImageCropLayers": ImageCropLayers, "CropDeck": CropDeck}
-# display names: the class stays ImageCropLayers so saved workflows keep loading
-NODE_DISPLAY_NAME_MAPPINGS = {"ImageCropLayers": "CropBoard", "CropDeck": "CropDeck"}
-WEB_DIRECTORY = "."
+NODE_CLASS_MAPPINGS = {"CropDeck": CropDeck}
+
+# Serve image_crop_layers.js from the package root as /extensions/ComfyUI-CropLayers/...
+WEB_DIRECTORY = "./"
