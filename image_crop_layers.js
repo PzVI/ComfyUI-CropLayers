@@ -926,6 +926,7 @@ function syncDeckInputs(node) {
         for (const inp of (node.inputs || [])) {
             try { if (inp && !inp.widget && inp.pos) inp.pos = void 0; } catch (_) {}
         }
+        hideInputLabels(node);   // v7.3: we draw input names ourselves, aligned to the dots
     } catch (_) {}
 }
 function ensureThumbsLoaded(node) {
@@ -1047,15 +1048,63 @@ function checkDeckSlots(node) {
 }
 function drawDeckExtras(node, ctx, c, zones) {
     checkDeckSlots(node);
+    // ---- v7.5.1: hide the frontend's autogrow group notice widget — the grey "images"
+    //      header under the title (DynamicGroupNoticeWidget, type dynamic_group_notice).
+    //      Belt AND suspenders: (a) widget.hidden / visibility suppression, and
+    //      (b) per-node wrappers around isWidgetRowVisible + getLayoutWidgets so the
+    //      row is never drawn and never occupies layout space regardless of internals.
+    const isNotice = (w) => !!w && (w.type === "dynamic_group_notice" || String(w.name || "").endsWith(".$notice"));
+    try {
+        for (const w of node.widgets || []) {
+            if (!isNotice(w)) continue;
+            try { if (!w.hidden) w.hidden = true; } catch (_) {}
+            try { const v = w.visibility || w._visibility; if (v) { v.suppression.byExtension = true; if (v.surfaces) v.surfaces.canvas = "never"; } } catch (_) {}
+            try { if (w.options) w.options.surfaces = Object.assign({}, w.options.surfaces, { canvas: "never" }); } catch (_) {}
+        }
+        if (!node.__iclpNoticePatched) {
+            node.__iclpNoticePatched = true;
+            const oRow = node.isWidgetRowVisible?.bind(node);
+            if (oRow) node.isWidgetRowVisible = (w) => (isNotice(w) ? false : oRow(w));
+            const oLay = node.getLayoutWidgets?.bind(node);
+            if (oLay) node.getLayoutWidgets = () => oLay().filter((w) => !isNotice(w));
+            try { console.log("[CropDeck] notice-widget hide applied:", (node.widgets || []).filter(isNotice).map((w) => w.name + "/" + w.type)); } catch (_) {}
+        }
+    } catch (_) {}
     // ---- left gutter: "image N" input labels (built-in litegraph labels are silenced)
     if (!(node.flags && node.flags.collapsed)) {
         ctx.font = "12px sans-serif"; ctx.textBaseline = "middle"; ctx.textAlign = "left";
         (node.inputs || []).forEach((inp, i) => {
-            let sy = null;
-            try { const p = node.getInputPos(i); if (p && node.pos) sy = p[1] - node.pos[1]; } catch (_) {}
+            let sy = null, sx = null;
+            try { const p = node.getInputPos(i); if (p && node.pos) { sy = p[1] - node.pos[1]; sx = p[0] - node.pos[0]; } } catch (_) {}
             if (sy == null) return;
             ctx.fillStyle = slotIsConnected(node, i) ? "#ddd" : "#777";
-            /* v6.1: native frontend draws slot names — custom gutter label removed */
+            // v7.3.1: keep silencing the built-in label EVERY frame — autogrow materializes
+            // input slots lazily and the frontend may recreate slot objects, so a one-shot
+            // init-time defineProperty gets lost (that's why duplicate labels appeared)
+            try {
+                if (inp && Object.getOwnPropertyDescriptor(inp, "renderingLabel") === undefined) {
+                    Object.defineProperty(inp, "renderingLabel", { get: () => "", configurable: true });
+                }
+            } catch (_) {}
+            // v7.3.2: the DRAWN label objects are node._concreteInputs (NodeInputSlot views
+            // whose draw() reads their own renderingLabel getter and offsets text by +10/+5);
+            // silencing node.inputs alone misses them — that's why duplicates persisted
+            try {
+                const ci = node._concreteInputs || [];
+                for (const cs of ci) {
+                    if (cs && Object.getOwnPropertyDescriptor(cs, "renderingLabel") === undefined) {
+                        Object.defineProperty(cs, "renderingLabel", { get: () => "", configurable: true });
+                    }
+                }
+            } catch (_) {}
+            // v7.5.2: own labels INSIDE the node — in the empty gutter between the left edge
+            // and the thumbnail column. ONLY for real image slots: the autogrow anchor input
+            // named "images" (index 0, right under the title) used to get a faded grey label
+            // from this very loop — that was the mystery "images" text, not a frontend widget.
+            const raw = String((inp && inp.name) || "");
+            if (/^images\.image_\d+$/.test(raw) || /^image_\d+$/.test(raw)) {
+                ctx.textAlign = "left"; ctx.fillText(raw.split(".").pop(), Math.max(6, (sx == null ? 0 : sx) + 8), sy + 1);
+            }
         });
     }
     // ---- thumbnail block between the inputs and the content: vertical scrollable list;
@@ -1135,6 +1184,13 @@ function hideOutputLabels(node) {
     // litegraph draws output names right-aligned next to the slot dots; we draw our
     // own justified "Layer N" labels in the gutter, so silence the built-in text
     for (const o of (node.outputs || [])) {
+        try { Object.defineProperty(o, "renderingLabel", { get: () => "", configurable: true }); } catch (_) {}
+    }
+}
+function hideInputLabels(node) {
+    // v7.3: same trick for inputs — the frontend's built-in input labels render BELOW
+    // the slot dots on this version; we draw "image_N" ourselves at the exact dot pos
+    for (const o of (node.inputs || [])) {
         try { Object.defineProperty(o, "renderingLabel", { get: () => "", configurable: true }); } catch (_) {}
     }
 }
