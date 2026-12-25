@@ -10,23 +10,14 @@ then get every frame as a separate full-resolution IMAGE output.
 | **CropDeck** | `CropDeck` | native auto-growing `images` group (`image_1 … image_16`) → up to 16 crop layers out (each layer crops from its own assigned input) |
 
 Category: `image/crop/layers`
-## Screenshots
 
-<<<<<<< Updated upstream
-![CropBoard — interactive multi-layer cropper: canvas preview, per-layer frames and controls](CropBoard.jpg)
-
-![CropDeck — multi-input deck: native auto-growing image inputs with the thumbnail panel and per-layer source assignment](CropDeck.jpg)
-=======
 ## Screenshots
 
 ![CropBoard — interactive multi-layer cropper: canvas preview, per-layer frames and controls](CropBoard.jpg)
 
 ![CropDeck — multi-input deck: native auto-growing image inputs with the thumbnail panel and per-layer source assignment](CropDeck.jpg)
 
->>>>>>> Stashed changes
 ---
-
-
 
 ## CropBoard
 
